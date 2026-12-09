@@ -188,8 +188,24 @@ st.header("Valuation models")
 st.bar_chart(pd.DataFrame([{"Model":x["Model"],"Estimated value":x["Value"]} for x in rows if x["Weight"]]).set_index("Model"))
 st.dataframe(pd.DataFrame(rows),hide_index=True,column_config={"Value":st.column_config.NumberColumn(format="$%.2f"),"Weight":st.column_config.NumberColumn(format="percent")})
 st.caption("Score = applicability² × reliability × primary boost (1.2) × agreement taper. Agreement = 1/(1+absolute log distance from median). Weights normalized across eligible models. Confidence is heuristic, not a probability.")
+st.header("Scenario analysis")
+scenarios=pd.DataFrame([{"Scenario":label,"FCF growth":gr,"Discount rate":rr,"DCF value":dcf(rr,gr)} for label,gr,rr in [("Bear",g-.05,r+.02),("Base",g,r),("Bull",g+.05,max(t+.005,r-.02))]])
+st.dataframe(scenarios,hide_index=True,column_config={"FCF growth":st.column_config.NumberColumn(format="percent"),"Discount rate":st.column_config.NumberColumn(format="percent"),"DCF value":st.column_config.NumberColumn(format="$%.2f")})
+st.subheader("Reverse DCF")
+lo,hi=-.9,2.0
+if dcf(r,lo) is not None and dcf(r,lo)<=p<=dcf(r,hi):
+    for _ in range(70):
+        mid=(lo+hi)/2
+        if dcf(r,mid)<p:lo=mid
+        else:hi=mid
+    st.metric("Implied five-year annual FCF growth",f"{(lo+hi)/2:.1%}")
+else:st.caption("Reverse DCF unavailable within the search range.")
 st.subheader("DCF sensitivity")
 st.dataframe(pd.DataFrame({f"{gr:.1%}":[dcf(rr,gr) for rr in [r-.02,r,r+.02]] for gr in [g-.05,g,g+.05]},index=[f"{rr:.1%}" for rr in [r-.02,r,r+.02]]))
+st.header("Research report")
+report=pd.DataFrame(rows)
+st.download_button("Download valuation models (CSV)",report.to_csv(index=False),file_name=ticker+"_valuation.csv",mime="text/csv")
+st.write(f"{len(eligible)} of 7 models eligible. Composite value is {fair/p-1:+.1%} relative to the reference price. Model disagreement and missing inputs reduce confidence.")
 st.subheader("Fundamental inputs")
 st.json({"currency":d.get("currency"),"FCF/share":f,"Sales/share":sales,"Forward EPS":eps,"Trailing EPS":trailing,"Book value/share":bv,"Net debt/share":nd,"Beta":beta,"Earnings growth":growth,"Annual dividend":div,"Analyst target (excluded)":num("targetMeanPrice")})
 st.caption("Sources: Yahoo Finance, Stooq and SEC company facts; cached 15 minutes. SEC annual figures are not necessarily TTM or split-adjusted. Quotes may be delayed. Missing data is excluded rather than imputed. FCF is a proxy, not verified FCFE. Multiples and growth are editable assumptions, not independently calibrated. Currency consistency is not independently verified.")
