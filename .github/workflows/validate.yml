@@ -13,3 +13,7 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m py_compile app.py
       - run: python -c "import streamlit, yfinance, pandas"
+
+      - run: python -m unittest -v test_valuation
+      - run: pip install pip-audit
+      - run: pip-audit -r requirements.txt
