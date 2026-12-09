@@ -6,6 +6,8 @@ import urllib.request
 import csv
 import io
 import re
+import json
+from datetime import date
 st.set_page_config(page_title="Equity Valuation Lab",layout="wide")
 st.markdown("""<style>
 [data-testid="stMetric"] {border:1px solid #8a9eb344;border-radius:16px;padding:16px}
@@ -16,6 +18,41 @@ st.markdown("""<style>
 st.markdown("[Research dashboard](#research-dashboard) · [Valuation models](#valuation-models) · [Sensitivity](#dcf-sensitivity) · [Data sources](#fundamental-inputs)")
 st.header("Research dashboard")
 st.caption("Fundamental valuation • Research estimates, not investment advice")
+def sec_json(url):
+    req=urllib.request.Request(url,headers={"User-Agent":"Equity Valuation Lab research contact research@example.com"})
+    with urllib.request.urlopen(req,timeout=12) as response:
+        return json.load(response)
+@st.cache_data(ttl=86400)
+def sec_symbols():
+    return sec_json("https://www.sec.gov/files/company_tickers.json")
+def sec_fundamentals(ticker):
+    match=next((x for x in sec_symbols().values() if x["ticker"]==ticker),None)
+    if not match:return {}
+    doc=sec_json("https://data.sec.gov/api/xbrl/companyfacts/CIK"+str(match["cik_str"]).zfill(10)+".json")
+    facts=doc["facts"].get("us-gaap",{})
+    def latest(tags,unit="USD",annual=False):
+        candidates=[]
+        for tag in tags:
+            for x in facts.get(tag,{}).get("units",{}).get(unit,[]):
+                if x.get("form") not in ("10-K","10-Q"):continue
+                if annual:
+                    if not x.get("start"):continue
+                    if not 330<=(date.fromisoformat(x["end"])-date.fromisoformat(x["start"])).days<=400:continue
+                elif x.get("start"):continue
+                candidates.append(x)
+        return max(candidates,key=lambda x:(x["end"],x.get("filed","")))["val"] if candidates else None
+    shares=latest(["CommonStockSharesOutstanding"],"shares")
+    if not shares:
+        entries=doc["facts"].get("dei",{}).get("EntityCommonStockSharesOutstanding",{}).get("units",{}).get("shares",[])
+        if entries:shares=max(entries,key=lambda x:(x["end"],x.get("filed","")))["val"]
+    rev=latest(["RevenueFromContractWithCustomerExcludingAssessedTax","Revenues","SalesRevenueNet"],annual=True)
+    ocf=latest(["NetCashProvidedByUsedInOperatingActivities"],annual=True)
+    capex=latest(["PaymentsToAcquirePropertyPlantAndEquipment"],annual=True)
+    equity=latest(["StockholdersEquity"])
+    cash=latest(["CashAndCashEquivalentsAtCarryingValue"])
+    debt=latest(["LongTermDebtCurrent","LongTermDebtAndFinanceLeaseObligationsCurrent"])
+    longdebt=latest(["LongTermDebtNoncurrent","LongTermDebtAndFinanceLeaseObligationsNoncurrent"])
+    return dict(longName=doc.get("entityName",ticker),currency="USD",fundamentalSource="SEC annual filings and latest balance sheet; not TTM",sharesOutstanding=shares,revenuePerShare=rev/shares if rev is not None and shares else None,freeCashflow=ocf-capex if ocf is not None and capex is not None else None,bookValue=equity/shares if equity is not None and shares else None,totalCash=cash,totalDebt=debt+longdebt if debt is not None and longdebt is not None else None,trailingEps=latest(["EarningsPerShareDiluted"],"USD/shares",True),dividendRate=latest(["CommonStockDividendsPerShareDeclared"],"USD/shares",True))
 @st.cache_data(ttl=900)
 def load(ticker):
     stock = yf.Ticker(ticker)
@@ -51,6 +88,15 @@ def load(ticker):
                 data["priceSource"]="Stooq closing price "+row.get("Date","")
         except Exception:
             pass
+    if not data.get("freeCashflow") or not data.get("sharesOutstanding"):
+        try:
+            sec=sec_fundamentals(ticker)
+            if sec.get("sharesOutstanding") and sec.get("freeCashflow") is not None:
+                for key in ["sharesOutstanding","revenuePerShare","freeCashflow","bookValue","totalCash","totalDebt","trailingEps","dividendRate","ebitda","earningsGrowth"]:
+                    data.pop(key,None)
+                data.update(sec)
+        except Exception:
+            pass
     return data
 ticker=st.text_input("Ticker","NVDA").strip().upper()
 if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,11}",ticker):
@@ -65,7 +111,7 @@ def num(k):
     v=d.get(k)
     return float(v) if isinstance(v,(int,float)) and math.isfinite(v) else None
 p=num("currentPrice") or num("regularMarketPrice")
-st.caption("Price source: "+d.get("priceSource","Unavailable"))
+st.caption("Price source: "+d.get("priceSource","Unavailable")+" | Fundamentals: "+d.get("fundamentalSource","Yahoo Finance where available"))
 if not p or p<=0:
     st.warning("Yahoo Finance quote unavailable. Enter a verified price manually or refresh.")
     p=st.number_input("Manual market price",min_value=0.0,value=0.0)
@@ -146,4 +192,4 @@ st.subheader("DCF sensitivity")
 st.dataframe(pd.DataFrame({f"{gr:.1%}":[dcf(rr,gr) for rr in [r-.02,r,r+.02]] for gr in [g-.05,g,g+.05]},index=[f"{rr:.1%}" for rr in [r-.02,r,r+.02]]))
 st.subheader("Fundamental inputs")
 st.json({"currency":d.get("currency"),"FCF/share":f,"Sales/share":sales,"Forward EPS":eps,"Trailing EPS":trailing,"Book value/share":bv,"Net debt/share":nd,"Beta":beta,"Earnings growth":growth,"Annual dividend":div,"Analyst target (excluded)":num("targetMeanPrice")})
-st.caption("Source: Yahoo Finance via yfinance; cached 15 minutes. Quotes may be delayed. Missing data is excluded rather than imputed. FCF is a proxy, not verified FCFE. Multiples and growth are editable assumptions, not independently calibrated. Currency consistency is not independently verified.")
+st.caption("Sources: Yahoo Finance, Stooq and SEC company facts; cached 15 minutes. SEC annual figures are not necessarily TTM or split-adjusted. Quotes may be delayed. Missing data is excluded rather than imputed. FCF is a proxy, not verified FCFE. Multiples and growth are editable assumptions, not independently calibrated. Currency consistency is not independently verified.")
