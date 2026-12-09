@@ -7,8 +7,29 @@ st.title("Equity Valuation Lab")
 st.caption("Fundamental valuation • Research estimates, not investment advice")
 @st.cache_data(ttl=900)
 def load(ticker):
-    return yf.Ticker(ticker).info
+    stock = yf.Ticker(ticker)
+    data = {}
+    try:
+        data.update(stock.info or {})
+    except Exception:
+        pass
+    if not (data.get("currentPrice") or data.get("regularMarketPrice")):
+        try:
+            price = float(stock.fast_info["last_price"])
+            if math.isfinite(price) and price > 0:
+                data["currentPrice"] = price
+        except Exception:
+            pass
+    if not (data.get("currentPrice") or data.get("regularMarketPrice")):
+        try:
+            hist = stock.history(period="5d", auto_adjust=False)
+            data["currentPrice"] = float(hist["Close"].dropna().iloc[-1])
+        except Exception:
+            pass
+    return data
 ticker=st.text_input("Ticker","NVDA").strip().upper()
+if st.button("Refresh market data"):
+    load.clear()
 try:
     d=load(ticker)
 except Exception as e:
@@ -18,7 +39,21 @@ def num(k):
     return float(v) if isinstance(v,(int,float)) and math.isfinite(v) else None
 p=num("currentPrice") or num("regularMarketPrice")
 if not p or p<=0:
-    st.error("No valid market price returned."); st.stop()
+    st.warning("Yahoo Finance quote unavailable. Enter a verified price manually or refresh.")
+    p=st.number_input("Manual market price",min_value=0.0,value=0.0)
+    if p<=0: st.stop()
+if not d.get("forwardEps") or not d.get("freeCashflow") or not d.get("sharesOutstanding"):
+    st.warning("Some fundamentals are unavailable. Enter verified inputs below; blank values remain excluded.")
+    with st.expander("Manual fundamental inputs",expanded=True):
+        for key,label in [("sharesOutstanding","Shares outstanding"),("freeCashflow","Annual free cash flow"),("revenuePerShare","Revenue per share"),("forwardEps","Forward EPS"),("trailingEps","Trailing EPS"),("bookValue","Book value per share"),("totalDebt","Total debt"),("totalCash","Total cash"),("ebitda","EBITDA"),("dividendRate","Annual dividend per share"),("beta","Beta"),("earningsGrowth","Earnings growth (decimal)")]:
+            if d.get(key) is None:
+                raw=st.text_input(label,key=ticker+key)
+                if raw.strip():
+                    try:
+                        val=float(raw.replace(",",""))
+                        if math.isfinite(val): d[key]=val
+                    except ValueError:
+                        st.warning("Invalid number: "+label)
 shares=num("sharesOutstanding")
 fcf=num("freeCashflow")
 f=fcf/shares if fcf is not None and shares else None
