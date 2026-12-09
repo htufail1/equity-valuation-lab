@@ -1,0 +1,84 @@
+import streamlit as st
+import yfinance as yf
+import pandas as pd
+import math
+st.set_page_config(page_title="Equity Valuation Lab",layout="wide")
+st.title("Equity Valuation Lab")
+st.caption("Fundamental valuation • Research estimates, not investment advice")
+@st.cache_data(ttl=900)
+def load(ticker):
+    return yf.Ticker(ticker).info
+ticker=st.text_input("Ticker","NVDA").strip().upper()
+try:
+    d=load(ticker)
+except Exception as e:
+    st.error("Market data unavailable. Try again later."); st.stop()
+def num(k):
+    v=d.get(k)
+    return float(v) if isinstance(v,(int,float)) and math.isfinite(v) else None
+p=num("currentPrice") or num("regularMarketPrice")
+if not p or p<=0:
+    st.error("No valid market price returned."); st.stop()
+shares=num("sharesOutstanding")
+fcf=num("freeCashflow")
+f=fcf/shares if fcf is not None and shares else None
+sales=num("revenuePerShare")
+eps=num("forwardEps")
+trailing=num("trailingEps")
+bv=num("bookValue")
+debt=num("totalDebt")
+cash=num("totalCash")
+nd=(debt-cash)/shares if debt is not None and cash is not None and shares else None
+ebitda=num("ebitda")
+div=num("dividendRate")
+beta=num("beta")
+growth=num("earningsGrowth")
+st.subheader(d.get("longName",ticker))
+a,b,c=st.columns(3)
+r=a.number_input("Cost of equity (%)",1.,50.,float(round(min(50,max(1,4.3+(beta if beta is not None else 1)*4.3)),2)))/100
+g=b.number_input("Five-year FCF growth (%)",-50.,100.,15.)/100
+t=c.number_input("Terminal growth (%)",0.,10.,3.)/100
+a,b,c=st.columns(3)
+ps=a.number_input("Target EV/sales",0.1,100.,9.)
+pe=b.number_input("Target forward P/E",0.1,150.,31.2)
+em=c.number_input("Target EV/EBITDA",0.1,100.,15.)
+if r<=t:
+    st.error("Cost of equity must exceed terminal growth.");st.stop()
+def dcf(rate,gr):
+    if f is None or f<=0 or rate<=t:return None
+    flows=[f*(1+gr)**i for i in range(1,6)]
+    return sum(x/(1+rate)**i for i,x in enumerate(flows,1))+flows[-1]*(1+t)/(rate-t)/(1+rate)**5
+rows=[]
+def add(name,v,a,q,formula,reason="",primary=False):
+    valid=v is not None and math.isfinite(v) and v>0 and not reason
+    rows.append(dict(Model=name,Value=v,Applicability=a,Reliability=q,Formula=formula,Reason=reason or ("" if valid else "Missing or nonpositive inputs"),Raw=a*a*q*(1.2 if primary else 1) if valid else 0))
+add("DCF (FCFE proxy)",dcf(r,g),.9,.7,"PV of 5-year FCF/share + terminal value",primary=True)
+add("EV/Sales",sales*ps-nd if sales is not None and nd is not None else None,.85,.65,"Sales/share × EV/Sales − net debt/share",primary=True)
+add("Forward P/E",eps*pe if eps and eps>0 else None,.7,.55,"Forward EPS × target P/E")
+add("Dividend discount",div*(1+t)/(r-t) if div and div>0 else None,.3,.6,"Dividend × (1+g)/(r−g)","Low payout" if not div or div/p<.01 else "")
+add("EV/EBITDA",ebitda*em/shares-nd if ebitda and shares and nd is not None else None,.7,.6,"EBITDA/share × multiple − net debt/share","Excluded to avoid correlated enterprise multiples" if sales and nd is not None else "")
+add("Peter Lynch",trailing*growth*100 if trailing and growth and 0<growth<=.25 else None,.4,.4,"Trailing EPS × earnings growth percent","Growth outside 0–25% range" if growth is None or not 0<growth<=.25 else "")
+add("Residual income",bv+(trailing-r*bv)/(r-t) if bv and trailing else None,.4,.5,"Book value + (EPS − cost of equity × book value)/(r−g)")
+eligible=[x["Value"] for x in rows if x["Raw"]>0]
+if not eligible:st.error("Insufficient fundamentals");st.stop()
+median=float(pd.Series(eligible).median())
+for x in rows:
+    x["Agreement"]=1/(1+abs(math.log(x["Value"]/median))) if x["Raw"] else 0
+    x["Score"]=x["Raw"]*x["Agreement"]
+total=sum(x["Score"] for x in rows)
+for x in rows:x["Weight"]=x["Score"]/total
+fair=sum(x["Value"]*x["Weight"] for x in rows if x["Weight"])
+confidence=100*sum(x["Weight"]*x["Reliability"]*x["Agreement"] for x in rows)*min(1,len(eligible)/3)
+a,b,c,e=st.columns(4)
+a.metric("Market price",f"${p:,.2f}")
+b.metric("Composite fair value",f"${fair:,.2f}")
+c.metric("Upside / downside",f"{fair/p-1:+.1%}")
+e.metric("Confidence",f"{confidence:.0f}/100")
+st.write(f"Illustrative 20–30% discount range: ${fair*.7:.2f}–${fair*.8:.2f} | 3-year convergence: {(fair/p)**(1/3)-1:+.1%} | 5-year: {(fair/p)**.2-1:+.1%}")
+st.dataframe(pd.DataFrame(rows),hide_index=True,column_config={"Value":st.column_config.NumberColumn(format="$%.2f"),"Weight":st.column_config.NumberColumn(format="percent")})
+st.caption("Score = applicability² × reliability × primary boost (1.2) × agreement taper. Agreement = 1/(1+absolute log distance from median). Weights normalized across eligible models. Confidence is heuristic, not a probability.")
+st.subheader("DCF sensitivity")
+st.dataframe(pd.DataFrame({f"{gr:.1%}":[dcf(rr,gr) for rr in [r-.02,r,r+.02]] for gr in [g-.05,g,g+.05]},index=[f"{rr:.1%}" for rr in [r-.02,r,r+.02]]))
+st.subheader("Fundamental inputs")
+st.json({"currency":d.get("currency"),"FCF/share":f,"Sales/share":sales,"Forward EPS":eps,"Trailing EPS":trailing,"Book value/share":bv,"Net debt/share":nd,"Beta":beta,"Earnings growth":growth,"Annual dividend":div,"Analyst target (excluded)":num("targetMeanPrice")})
+st.caption("Source: Yahoo Finance via yfinance; cached 15 minutes. Quotes may be delayed. Missing data is excluded rather than imputed. FCF is a proxy, not verified FCFE. Multiples and growth are editable assumptions, not independently calibrated. Currency consistency is not independently verified.")
