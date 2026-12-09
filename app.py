@@ -2,6 +2,7 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import math
+from valuation import finite, positive, dcf as calculate_dcf, blend
 import random
 import os
 import logging
@@ -69,20 +70,20 @@ def load(ticker):
         data.update(stock.info or {})
     except Exception:
         pass
-    if not (data.get("currentPrice") or data.get("regularMarketPrice")):
+    if not any(positive(data.get(k)) for k in ("currentPrice","regularMarketPrice")):
         try:
             price = float(stock.fast_info["last_price"])
             if math.isfinite(price) and price > 0:
                 data["currentPrice"] = price
         except Exception:
             pass
-    if not (data.get("currentPrice") or data.get("regularMarketPrice")):
+    if not any(positive(data.get(k)) for k in ("currentPrice","regularMarketPrice")):
         try:
             hist = stock.history(period="5d", auto_adjust=False)
             data["currentPrice"] = float(hist["Close"].dropna().iloc[-1])
         except Exception:
             pass
-    if data.get("currentPrice") or data.get("regularMarketPrice"):
+    if any(positive(data.get(k)) for k in ("currentPrice","regularMarketPrice")):
         data["priceSource"]="Yahoo Finance quote or recent close"
     else:
         try:
@@ -94,6 +95,7 @@ def load(ticker):
             if math.isfinite(price) and price>0:
                 data["currentPrice"]=price
                 data["priceSource"]="Stooq closing price "+row.get("Date","")
+                data["quoteDate"]=row.get("Date")
         except Exception:
             pass
     if not data.get("freeCashflow") or not data.get("sharesOutstanding"):
@@ -120,8 +122,16 @@ latency=time.monotonic()-started
 logger.info("ticker=%s retrieval_seconds=%.3f fields=%d",ticker,latency,len(d))
 def num(k):
     v=d.get(k)
-    return float(v) if isinstance(v,(int,float)) and math.isfinite(v) else None
-p=num("currentPrice") or num("regularMarketPrice")
+    return float(v) if finite(v) else None
+p=next((num(k) for k in ("currentPrice","regularMarketPrice") if positive(num(k))),None)
+if d.get("currency") not in (None,"USD") or d.get("financialCurrency") not in (None,"USD"):
+    st.error("Non-USD financial data is not supported by this model.");st.stop()
+if not d.get("currency"):st.warning("Quote currency not independently verified.")
+if d.get("quoteDate"):
+    try:
+        if (date.today()-date.fromisoformat(d["quoteDate"])).days>7:
+            st.warning("Backup quote is older than seven days.");p=None
+    except ValueError:p=None
 st.caption("Price source: "+d.get("priceSource","Unavailable")+" | Fundamentals: "+d.get("fundamentalSource","Yahoo Finance where available"))
 if not p or p<=0:
     st.warning("Yahoo Finance quote unavailable. Enter a verified price manually or refresh.")
@@ -131,7 +141,7 @@ if not d.get("forwardEps") or not d.get("freeCashflow") or not d.get("sharesOuts
     st.warning("Some fundamentals are unavailable. Enter verified inputs below; blank values remain excluded.")
     with st.expander("Manual fundamental inputs",expanded=True):
         for key,label in [("sharesOutstanding","Shares outstanding"),("freeCashflow","Annual free cash flow"),("revenuePerShare","Revenue per share"),("forwardEps","Forward EPS"),("trailingEps","Trailing EPS"),("bookValue","Book value per share"),("totalDebt","Total debt"),("totalCash","Total cash"),("ebitda","EBITDA"),("dividendRate","Annual dividend per share"),("beta","Beta"),("earningsGrowth","Earnings growth (decimal)")]:
-            if d.get(key) is None:
+            if not finite(d.get(key)):
                 raw=st.text_input(label,key=ticker+key)
                 if raw.strip():
                     try:
@@ -140,6 +150,7 @@ if not d.get("forwardEps") or not d.get("freeCashflow") or not d.get("sharesOuts
                     except ValueError:
                         st.warning("Invalid number: "+label)
 shares=num("sharesOutstanding")
+if not positive(shares):shares=None
 fcf=num("freeCashflow")
 f=fcf/shares if fcf is not None and shares else None
 sales=num("revenuePerShare")
@@ -165,9 +176,7 @@ em=c.number_input("Target EV/EBITDA",0.1,100.,15.)
 if r<=t:
     st.error("Cost of equity must exceed terminal growth.");st.stop()
 def dcf(rate,gr):
-    if f is None or f<=0 or rate<=t:return None
-    flows=[f*(1+gr)**i for i in range(1,6)]
-    return sum(x/(1+rate)**i for i,x in enumerate(flows,1))+flows[-1]*(1+t)/(rate-t)/(1+rate)**5
+    return calculate_dcf(f,rate,gr,t)
 rows=[]
 def add(name,v,a,q,formula,reason="",primary=False):
     valid=v is not None and math.isfinite(v) and v>0 and not reason
@@ -179,16 +188,9 @@ add("Dividend discount",div*(1+t)/(r-t) if div and div>0 else None,.3,.6,"Divide
 add("EV/EBITDA",ebitda*em/shares-nd if ebitda and shares and nd is not None else None,.7,.6,"EBITDA/share × multiple − net debt/share","Excluded to avoid correlated enterprise multiples" if sales and nd is not None else "")
 add("Peter Lynch",trailing*growth*100 if trailing and growth and 0<growth<=.25 else None,.4,.4,"Trailing EPS × earnings growth percent","Growth outside 0–25% range" if growth is None or not 0<growth<=.25 else "")
 add("Residual income",bv+(trailing-r*bv)/(r-t) if bv and trailing else None,.4,.5,"Book value + (EPS − cost of equity × book value)/(r−g)")
-eligible=[x["Value"] for x in rows if x["Raw"]>0]
-if not eligible:st.error("Insufficient fundamentals");st.stop()
-median=float(pd.Series(eligible).median())
-for x in rows:
-    x["Agreement"]=1/(1+abs(math.log(x["Value"]/median))) if x["Raw"] else 0
-    x["Score"]=x["Raw"]*x["Agreement"]
-total=sum(x["Score"] for x in rows)
-for x in rows:x["Weight"]=x["Score"]/total
-fair=sum(x["Value"]*x["Weight"] for x in rows if x["Weight"])
-confidence=100*sum(x["Weight"]*x["Reliability"]*x["Agreement"] for x in rows)*min(1,len(eligible)/3)
+result=blend(rows)
+if result is None:st.error("Insufficient validated fundamentals");st.stop()
+fair,confidence,eligible=result
 a,b,c,e=st.columns(4)
 a.metric("Market price",f"${p:,.2f}")
 b.metric("Composite fair value",f"${fair:,.2f}")
@@ -249,7 +251,8 @@ st.header("AI-powered research assistance")
 st.caption("Optional AI uses only the displayed research inputs. Without a configured API key, the deterministic research summary remains available.")
 st.write(f"Model range: ${min(eligible):,.2f} to ${max(eligible):,.2f}. Data coverage: {coverage:.0%}. The composite is sensitive to the assumed growth, discount rate and multiples.")
 question=st.text_area("Ask about the valuation", "Explain the model disagreement and key risks.")
-if st.button("Generate AI research"):
+if st.button("Generate AI research",disabled=os.environ.get("ENABLE_PUBLIC_AI")!="1"):
+    # Public AI is disabled unless the owner explicitly enables it.
     key=os.environ.get("OPENAI_API_KEY")
     if not key:
         try:key=st.secrets.get("OPENAI_API_KEY")
