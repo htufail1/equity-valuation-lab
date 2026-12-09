@@ -2,8 +2,19 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import math
+import urllib.request
+import csv
+import io
+import re
 st.set_page_config(page_title="Equity Valuation Lab",layout="wide")
-st.title("Equity Valuation Lab")
+st.markdown("""<style>
+[data-testid="stMetric"] {border:1px solid #8a9eb344;border-radius:16px;padding:16px}
+.hero {background:linear-gradient(115deg,#101f38,#164c65);color:white;padding:36px 28px;border-radius:20px;margin-bottom:24px}
+.hero h1 {color:white;font-size:clamp(30px,5vw,52px);line-height:1.12}
+.hero p {color:#d5e8ef;font-size:17px}
+</style><div class="hero"><small>EQUITY / VALUATION LAB</small><h1>Understand what a business is worth.</h1><p>Seven valuation methods. Transparent assumptions. One research dashboard.</p></div>""",unsafe_allow_html=True)
+st.markdown("[Research dashboard](#research-dashboard) · [Valuation models](#valuation-models) · [Sensitivity](#dcf-sensitivity) · [Data sources](#fundamental-inputs)")
+st.header("Research dashboard")
 st.caption("Fundamental valuation • Research estimates, not investment advice")
 @st.cache_data(ttl=900)
 def load(ticker):
@@ -26,8 +37,24 @@ def load(ticker):
             data["currentPrice"] = float(hist["Close"].dropna().iloc[-1])
         except Exception:
             pass
+    if data.get("currentPrice") or data.get("regularMarketPrice"):
+        data["priceSource"]="Yahoo Finance quote or recent close"
+    else:
+        try:
+            url="https://stooq.com/q/l/?s="+ticker.lower()+".us&f=sd2t2ohlcv&h&e=csv"
+            req=urllib.request.Request(url,headers={"User-Agent":"Mozilla/5.0"})
+            with urllib.request.urlopen(req,timeout=12) as response:
+                row=next(csv.DictReader(io.StringIO(response.read().decode())))
+            price=float(row["Close"])
+            if math.isfinite(price) and price>0:
+                data["currentPrice"]=price
+                data["priceSource"]="Stooq closing price "+row.get("Date","")
+        except Exception:
+            pass
     return data
 ticker=st.text_input("Ticker","NVDA").strip().upper()
+if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,11}",ticker):
+    st.warning("Enter a valid US stock ticker.");st.stop()
 if st.button("Refresh market data"):
     load.clear()
 try:
@@ -38,6 +65,7 @@ def num(k):
     v=d.get(k)
     return float(v) if isinstance(v,(int,float)) and math.isfinite(v) else None
 p=num("currentPrice") or num("regularMarketPrice")
+st.caption("Price source: "+d.get("priceSource","Unavailable"))
 if not p or p<=0:
     st.warning("Yahoo Finance quote unavailable. Enter a verified price manually or refresh.")
     p=st.number_input("Manual market price",min_value=0.0,value=0.0)
@@ -110,6 +138,8 @@ b.metric("Composite fair value",f"${fair:,.2f}")
 c.metric("Upside / downside",f"{fair/p-1:+.1%}")
 e.metric("Confidence",f"{confidence:.0f}/100")
 st.write(f"Illustrative 20–30% discount range: ${fair*.7:.2f}–${fair*.8:.2f} | 3-year convergence: {(fair/p)**(1/3)-1:+.1%} | 5-year: {(fair/p)**.2-1:+.1%}")
+st.header("Valuation models")
+st.bar_chart(pd.DataFrame([{"Model":x["Model"],"Estimated value":x["Value"]} for x in rows if x["Weight"]]).set_index("Model"))
 st.dataframe(pd.DataFrame(rows),hide_index=True,column_config={"Value":st.column_config.NumberColumn(format="$%.2f"),"Weight":st.column_config.NumberColumn(format="percent")})
 st.caption("Score = applicability² × reliability × primary boost (1.2) × agreement taper. Agreement = 1/(1+absolute log distance from median). Weights normalized across eligible models. Confidence is heuristic, not a probability.")
 st.subheader("DCF sensitivity")
