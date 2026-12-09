@@ -2,6 +2,12 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import math
+import random
+import os
+import logging
+import time
+logging.basicConfig(level=logging.INFO)
+logger=logging.getLogger("valuation")
 import urllib.request
 import csv
 import io
@@ -16,6 +22,8 @@ st.markdown("""<style>
 .hero p {color:#d5e8ef;font-size:17px}
 </style><div class="hero"><small>EQUITY / VALUATION LAB</small><h1>Understand what a business is worth.</h1><p>Seven valuation methods. Transparent assumptions. One research dashboard.</p></div>""",unsafe_allow_html=True)
 st.markdown("[Research dashboard](#research-dashboard) · [Valuation models](#valuation-models) · [Sensitivity](#dcf-sensitivity) · [Data sources](#fundamental-inputs)")
+st.sidebar.header("Research navigation")
+st.sidebar.markdown("[Dashboard](#research-dashboard)\n\n[Data reliability](#reliable-financial-data)\n\n[Valuation](#valuation-models)\n\n[Scenarios](#scenario-analysis)\n\n[Research assistant](#ai-powered-research-assistance)\n\n[Research tools](#research-tools)\n\n[Operations](#production-infrastructure)")
 st.header("Research dashboard")
 st.caption("Fundamental valuation • Research estimates, not investment advice")
 def sec_json(url):
@@ -103,10 +111,13 @@ if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,11}",ticker):
     st.warning("Enter a valid US stock ticker.");st.stop()
 if st.button("Refresh market data"):
     load.clear()
+started=time.monotonic()
 try:
     d=load(ticker)
 except Exception as e:
     st.error("Market data unavailable. Try again later."); st.stop()
+latency=time.monotonic()-started
+logger.info("ticker=%s retrieval_seconds=%.3f fields=%d",ticker,latency,len(d))
 def num(k):
     v=d.get(k)
     return float(v) if isinstance(v,(int,float)) and math.isfinite(v) else None
@@ -184,13 +195,37 @@ b.metric("Composite fair value",f"${fair:,.2f}")
 c.metric("Upside / downside",f"{fair/p-1:+.1%}")
 e.metric("Confidence",f"{confidence:.0f}/100")
 st.write(f"Illustrative 20–30% discount range: ${fair*.7:.2f}–${fair*.8:.2f} | 3-year convergence: {(fair/p)**(1/3)-1:+.1%} | 5-year: {(fair/p)**.2-1:+.1%}")
+st.header("Reliable financial data")
+required=["sharesOutstanding","freeCashflow","revenuePerShare","forwardEps","trailingEps","bookValue","totalDebt","totalCash","ebitda","dividendRate","beta","earningsGrowth"]
+coverage=sum(d.get(k) is not None for k in required)/len(required)
+st.progress(coverage,text=f"Fundamental input coverage: {coverage:.0%}")
+st.dataframe(pd.DataFrame([{"Field":k,"Available":d.get(k) is not None,"Value":d.get(k)} for k in required]),hide_index=True)
 st.header("Valuation models")
+st.caption("Advanced valuation intelligence")
 st.bar_chart(pd.DataFrame([{"Model":x["Model"],"Estimated value":x["Value"]} for x in rows if x["Weight"]]).set_index("Model"))
 st.dataframe(pd.DataFrame(rows),hide_index=True,column_config={"Value":st.column_config.NumberColumn(format="$%.2f"),"Weight":st.column_config.NumberColumn(format="percent")})
 st.caption("Score = applicability² × reliability × primary boost (1.2) × agreement taper. Agreement = 1/(1+absolute log distance from median). Weights normalized across eligible models. Confidence is heuristic, not a probability.")
 st.header("Scenario analysis")
 scenarios=pd.DataFrame([{"Scenario":label,"FCF growth":gr,"Discount rate":rr,"DCF value":dcf(rr,gr)} for label,gr,rr in [("Bear",g-.05,r+.02),("Base",g,r),("Bull",g+.05,max(t+.005,r-.02))]])
 st.dataframe(scenarios,hide_index=True,column_config={"FCF growth":st.column_config.NumberColumn(format="percent"),"Discount rate":st.column_config.NumberColumn(format="percent"),"DCF value":st.column_config.NumberColumn(format="$%.2f")})
+st.subheader("Monte Carlo DCF")
+vol=st.slider("Growth uncertainty (percentage points)",1,30,10)/100
+ratevol=st.slider("Discount rate uncertainty (percentage points)",1,10,2)/100
+rng=random.Random(42)
+sim=[]
+for _ in range(1000):
+    gr=max(-.9,min(2,rng.gauss(g,vol)))
+    rr=rng.gauss(r,ratevol)
+    if rr<=t+.005:continue
+    v=dcf(rr,gr)
+    if v is not None and math.isfinite(v):sim.append(v)
+if sim:
+    q=pd.Series(sim).quantile([.1,.5,.9])
+    a,b,c=st.columns(3)
+    for col,label,v in zip([a,b,c],["10th percentile","Median","90th percentile"],q):col.metric(label,f"${v:,.2f}")
+    bins=pd.cut(pd.Series(sim),bins=25,duplicates="drop").value_counts(sort=False)
+    st.bar_chart(pd.DataFrame({"Count":bins.values},index=bins.index.astype(str)))
+    st.caption(f"{len(sim)} accepted simulations of 1,000; invalid discount rates excluded. Assumed normal independent inputs, not calibrated probabilities.")
 st.subheader("Reverse DCF")
 lo,hi=-.9,2.0
 if dcf(r,lo) is not None and dcf(r,lo)<=p<=dcf(r,hi):
@@ -209,3 +244,51 @@ st.write(f"{len(eligible)} of 7 models eligible. Composite value is {fair/p-1:+.
 st.subheader("Fundamental inputs")
 st.json({"currency":d.get("currency"),"FCF/share":f,"Sales/share":sales,"Forward EPS":eps,"Trailing EPS":trailing,"Book value/share":bv,"Net debt/share":nd,"Beta":beta,"Earnings growth":growth,"Annual dividend":div,"Analyst target (excluded)":num("targetMeanPrice")})
 st.caption("Sources: Yahoo Finance, Stooq and SEC company facts; cached 15 minutes. SEC annual figures are not necessarily TTM or split-adjusted. Quotes may be delayed. Missing data is excluded rather than imputed. FCF is a proxy, not verified FCFE. Multiples and growth are editable assumptions, not independently calibrated. Currency consistency is not independently verified.")
+
+st.header("AI-powered research assistance")
+st.caption("Optional AI uses only the displayed research inputs. Without a configured API key, the deterministic research summary remains available.")
+st.write(f"Model range: ${min(eligible):,.2f} to ${max(eligible):,.2f}. Data coverage: {coverage:.0%}. The composite is sensitive to the assumed growth, discount rate and multiples.")
+question=st.text_area("Ask about the valuation", "Explain the model disagreement and key risks.")
+if st.button("Generate AI research"):
+    key=os.environ.get("OPENAI_API_KEY")
+    if not key:
+        try:key=st.secrets.get("OPENAI_API_KEY")
+        except Exception:pass
+    if not key:st.info("AI provider not configured. The owner must add a server-side API key; requests may incur charges.")
+    else:
+        try:
+            payload={"model":"gpt-4.1-mini","input":"Explain the supplied financial estimates, identify limitations, do not invent facts or recommend trades. "+json.dumps({"ticker":ticker,"price":p,"fair":fair,"confidence":confidence,"models":rows,"question":question[:1000]},default=str),"max_output_tokens":600}
+            req=urllib.request.Request("https://api.openai.com/v1/responses",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"})
+            with urllib.request.urlopen(req,timeout=30) as response: result=json.load(response)
+            st.write("\n".join(c["text"] for item in result.get("output",[]) for c in item.get("content",[]) if c.get("type")=="output_text"))
+        except Exception:st.error("AI request failed. Check provider configuration and quota.")
+st.header("Research tools")
+if "watchlist" not in st.session_state:st.session_state.watchlist=[]
+if st.button("Add current ticker to watchlist") and ticker not in st.session_state.watchlist:st.session_state.watchlist.append(ticker)
+st.write("Session watchlist: "+(", ".join(st.session_state.watchlist) or "Empty"))
+if st.button("Clear watchlist"):st.session_state.watchlist=[]
+@st.cache_data(ttl=900)
+def history(symbol):
+    return yf.Ticker(symbol).history(period="1y",auto_adjust=False)
+if st.button("Load historical price chart"):
+    try:
+        hist=history(ticker)
+        if hist.empty:st.warning("Historical prices unavailable.")
+        else:st.line_chart(hist["Close"])
+    except Exception:st.warning("Historical prices unavailable.")
+peers=st.text_input("Compare or screen up to five US tickers", "AAPL,MSFT,AMD")
+if st.button("Run comparison"):
+    comparison=[]
+    for symbol in list(dict.fromkeys(x.strip().upper() for x in peers.split(",") if re.fullmatch(r"[A-Za-z][A-Za-z0-9.-]{0,11}",x.strip())))[:5]:
+        try:
+            data=load(symbol)
+            price=data.get("currentPrice") or data.get("regularMarketPrice")
+            forward=data.get("forwardEps")
+            value=forward*pe if isinstance(forward,(int,float)) and forward>0 else None
+            comparison.append({"Ticker":symbol,"Price":price,"Forward EPS":forward,"Forward P/E model value":value,"Model upside":value/price-1 if value is not None and price and price>0 else None})
+        except Exception:comparison.append({"Ticker":symbol,"Status":"Unavailable"})
+    st.dataframe(pd.DataFrame(comparison),hide_index=True)
+    st.caption("Single-model comparison using the same target P/E, not the full composite screener.")
+st.header("Production infrastructure")
+st.write({"retrieval_seconds":round(latency,3),"input_coverage":coverage,"eligible_models":len(eligible),"cache_ttl_seconds":900,"hosting":"Streamlit Community Cloud","watchlist_storage":"session only"})
+st.caption("Operational metrics are request-local. Persistent monitoring, database and distributed rate limiting are not configured.")
